@@ -38,6 +38,19 @@ import {
   ParsedMouseEvent,
   parseMouseEvents,
 } from './mouse.js';
+import {
+  appendPastedPromptText,
+  BracketedPasteParser,
+  deleteTrailingCharOrPasteToken,
+  DISABLE_BRACKETED_PASTE_SEQ,
+  ENABLE_BRACKETED_PASTE_SEQ,
+  expandPastedTokens,
+  isStrippedTerminalEscape,
+  PastedChunkEntry,
+  sanitizePastedText,
+  splitPromptLineSegments,
+  wrapPromptLines,
+} from './paste.js';
 import { getHowtoRenderLines } from './howtoContent.js';
 import {
   wrapTextLines,
@@ -503,6 +516,17 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
   const [inputValue, setInputValue] = useState<string>('');
   const inputValueRef = useRef<string>('');
   const roleDraftsRef = useRef<Partial<Record<ActorRole, string>>>({});
+  const pastedEntriesByTargetRef = useRef<
+    Record<string, PastedChunkEntry[]>
+  >({});
+  const pasteParserRef = useRef<BracketedPasteParser>(
+    new BracketedPasteParser(),
+  );
+  const suppressNextUseInputRef = useRef<boolean>(false);
+  const pasteFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handlePastedPayloadRef = useRef<(rawPasted: string) => void>(() => {});
+  const viewModeRef = useRef<'startup' | 'chat' | 'multipanel'>(viewMode);
+  viewModeRef.current = viewMode;
   const activeRoleRef = useRef<ActorRole>(activeRole);
   activeRoleRef.current = activeRole;
   const [selectedSlashIdx, setSelectedSlashIdx] = useState<number>(0);
@@ -668,13 +692,15 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     }) as typeof stdout.write;
 
     stdout.write = syncedWrite;
-    origWrite(ENABLE_MOUSE_TRACKING_SEQ);
+    origWrite(`${ENABLE_MOUSE_TRACKING_SEQ}${ENABLE_BRACKETED_PASTE_SEQ}`);
 
     const restoreTerminal = () => {
       try {
         stdout.write = origWrite;
         if (!stdout.writableEnded && !stdout.destroyed) {
-          origWrite(`${DISABLE_MOUSE_TRACKING_SEQ}\x1b[?2026l`);
+          origWrite(
+            `${DISABLE_MOUSE_TRACKING_SEQ}${DISABLE_BRACKETED_PASTE_SEQ}\x1b[?2026l`,
+          );
         }
       } catch {
         // Ignore write errors during process teardown
@@ -715,6 +741,36 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     const onRawData = (data: Buffer | string) => {
       const seq = typeof data === 'string' ? data : data.toString('utf8');
       lastRawInputRef.current = seq;
+
+      // Intercept xterm Bracketed Paste Mode (\x1b[200~ ... \x1b[201~) across
+      // arbitrary stdin chunk splits so pasted newlines (\r) or tabs (\t) never
+      // fire prematurely as Enter or Tab in Ink's useInput.
+      const pasteResult = pasteParserRef.current.feed(seq);
+      if (pasteResult.consumed) {
+        suppressNextUseInputRef.current = true;
+        if (pasteFlushTimerRef.current) {
+          clearTimeout(pasteFlushTimerRef.current);
+          pasteFlushTimerRef.current = null;
+        }
+        if (pasteResult.leadingText) {
+          handlePastedPayloadRef.current(pasteResult.leadingText);
+        }
+        for (const pastedBlock of pasteResult.completedPastes) {
+          handlePastedPayloadRef.current(pastedBlock);
+        }
+        if (pasteResult.trailingText) {
+          handlePastedPayloadRef.current(pasteResult.trailingText);
+        }
+        if (pasteParserRef.current.isActive()) {
+          pasteFlushTimerRef.current = setTimeout(() => {
+            const pending = pasteParserRef.current.flushIncomplete();
+            if (pending !== null) {
+              handlePastedPayloadRef.current(pending);
+            }
+          }, 150);
+        }
+        return;
+      }
 
       if (
         seq === '\x0e' ||         // Ctrl+N raw
@@ -758,6 +814,10 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     emitter.on(eventName, onRawData);
     return () => {
       emitter.off(eventName, onRawData);
+      if (pasteFlushTimerRef.current) {
+        clearTimeout(pasteFlushTimerRef.current);
+        pasteFlushTimerRef.current = null;
+      }
     };
   }, [stdin, internal_eventEmitter]);
 
@@ -806,6 +866,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
 
   const goToStartupWindow = () => {
     closeAllModals();
+    pastedEntriesByTargetRef.current.__startup__ = [];
     inputValueRef.current = '';
     setInputValue('');
     setViewMode('startup');
@@ -1052,7 +1113,12 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     : [];
 
   const executeCommandOrMessage = async (rawText: string) => {
-    const trimmed = rawText.trim();
+    const targetKey = viewMode === 'startup' ? '__startup__' : activeRole;
+    const expandedText = expandPastedTokens(
+      rawText,
+      pastedEntriesByTargetRef.current[targetKey] ?? [],
+    );
+    const trimmed = expandedText.trim();
     if (!trimmed) return;
 
     // Handle slash commands starting with "/"
@@ -1060,6 +1126,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
       const parts = trimmed.split(/\s+/);
       const cmdToken = parts[0].toLowerCase();
       if (cmdToken === '/tree' || cmdToken === '/explorer' || cmdToken === '/files') {
+        pastedEntriesByTargetRef.current[targetKey] = [];
         inputValueRef.current = '';
         setInputValue('');
         setIsTreeExplorerOpen((prev) => !prev);
@@ -1067,6 +1134,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
       }
 
       if (viewMode !== 'startup') {
+        pastedEntriesByTargetRef.current[targetKey] = [];
         inputValueRef.current = '';
         setInputValue('');
         setStatusBanner(
@@ -1076,6 +1144,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
         );
         return;
       }
+      pastedEntriesByTargetRef.current[targetKey] = [];
       inputValueRef.current = '';
       setInputValue('');
 
@@ -1620,6 +1689,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
 
     // Non-command input entered on the main startup screen
     if (viewMode === 'startup') {
+      pastedEntriesByTargetRef.current.__startup__ = [];
       inputValueRef.current = '';
       setInputValue('');
       setStatusBanner(
@@ -1631,6 +1701,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     }
 
     // Normal conversation message sent to the currently active professional
+    pastedEntriesByTargetRef.current[activeRole] = [];
     inputValueRef.current = '';
     setInputValue('');
     roleDraftsRef.current[activeRole] = '';
@@ -2364,7 +2435,87 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     }
   };
 
+  const applyPromptPaste = (rawPasted: string) => {
+    const targetKey = viewModeRef.current === 'startup' ? '__startup__' : activeRoleRef.current;
+    const currentEntries = pastedEntriesByTargetRef.current[targetKey] ?? [];
+    const { nextInput, nextEntries } = appendPastedPromptText(
+      inputValueRef.current,
+      currentEntries,
+      rawPasted,
+    );
+    pastedEntriesByTargetRef.current[targetKey] = nextEntries;
+    inputValueRef.current = nextInput;
+    setInputValue(nextInput);
+    if (viewModeRef.current !== 'startup') {
+      const role = activeRoleRef.current;
+      roleDraftsRef.current[role] = nextInput;
+      setRoleDrafts((d) => ({ ...d, [role]: nextInput }));
+    }
+    if (selectedSlashIdx !== 0) setSelectedSlashIdx(0);
+  };
+
+  handlePastedPayloadRef.current = (rawPasted: string) => {
+    const cleanSingleLine = sanitizePastedText(rawPasted)
+      .replace(/\n+/g, ' ')
+      .trim();
+    if (projectWizardStep !== 'CLOSED') {
+      if (cleanSingleLine) {
+        setWizardInput((prev) => prev + cleanSingleLine);
+      }
+      return;
+    }
+    if (isAuthModalOpen && isEditingAuthKey) {
+      const cleanKey = sanitizePastedText(rawPasted).replace(/\s+/g, '');
+      if (cleanKey) {
+        setAuthKeyDraft((prev) => prev + cleanKey);
+      }
+      return;
+    }
+    if (isSettingsOpen && isEditingWorkDir) {
+      const cleanPath = sanitizePastedText(rawPasted).replace(/[\r\n]+/g, '');
+      if (cleanPath) {
+        setWorkDirDraft((prev) => prev + cleanPath);
+      }
+      return;
+    }
+    if (isModelsModalOpen) {
+      if (cleanSingleLine) {
+        setModelsFilterQuery((prev) => prev + cleanSingleLine);
+        setSelectedModelIdx(0);
+      }
+      return;
+    }
+    if (
+      isProjectsModalOpen ||
+      isAgentsModalOpen ||
+      isSystemModalOpen ||
+      isLogsModalOpen ||
+      isAuthModalOpen ||
+      isSettingsOpen ||
+      isWorkersModalOpen ||
+      isHelpOpen ||
+      isHowtoOpen ||
+      isExitConfirmOpen ||
+      isTreeExplorerOpen ||
+      dbModalOutput.length > 0 ||
+      localModalOutput.length > 0
+    ) {
+      return;
+    }
+    applyPromptPaste(rawPasted);
+  };
+
   useInput((input, key) => {
+    // -1. Suppress Ink's keypress handler when raw bracketed paste (\x1b[200~...\x1b[201~)
+    //     is already being consumed by `onRawData`.
+    if (suppressNextUseInputRef.current) {
+      suppressNextUseInputRef.current = false;
+      return;
+    }
+    if (pasteParserRef.current.isActive()) {
+      return;
+    }
+
     // 0. Intercept SGR/X10 terminal mouse escape sequences so they trigger UI actions
     //    and never leak raw sequences into text prompt inputs
     if (isMouseSequence(input)) {
@@ -2877,7 +3028,8 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
         return;
       }
       if (!key.ctrl && !key.meta && input) {
-        setModelsFilterQuery((prev) => prev + input);
+        const clean = sanitizePastedText(input).replace(/\n+/g, ' ');
+        setModelsFilterQuery((prev) => prev + clean);
         setSelectedModelIdx(0);
       }
       return;
@@ -2913,7 +3065,8 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
           return;
         }
         if (input && !key.ctrl && !key.meta) {
-          setAuthKeyDraft((prev) => prev + input);
+          const clean = sanitizePastedText(input).replace(/\s+/g, '');
+          setAuthKeyDraft((prev) => prev + clean);
           return;
         }
         return;
@@ -3209,6 +3362,8 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     // ESC key navigation: clears input, goes to previous screen, or asks to exit on startup screen
     if (key.escape) {
       if (inputValue.length > 0) {
+        const targetKey = viewMode === 'startup' ? '__startup__' : activeRole;
+        pastedEntriesByTargetRef.current[targetKey] = [];
         inputValueRef.current = '';
         roleDraftsRef.current[activeRole] = '';
         setRoleDrafts((d) => ({ ...d, [activeRole]: '' }));
@@ -3355,36 +3510,45 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     }
 
     if (key.backspace || key.delete) {
-      setInputValue((prev) => {
-        const next = prev.slice(0, -1);
-        inputValueRef.current = next;
-        roleDraftsRef.current[activeRole] = next;
-        setRoleDrafts((d) => ({ ...d, [activeRole]: next }));
-        return next;
-      });
+      const targetKey = viewMode === 'startup' ? '__startup__' : activeRole;
+      const currentEntries = pastedEntriesByTargetRef.current[targetKey] ?? [];
+      const { nextInput, nextEntries } = deleteTrailingCharOrPasteToken(
+        inputValueRef.current,
+        currentEntries,
+      );
+      pastedEntriesByTargetRef.current[targetKey] = nextEntries;
+      inputValueRef.current = nextInput;
+      setInputValue(nextInput);
+      if (viewMode !== 'startup') {
+        roleDraftsRef.current[activeRole] = nextInput;
+        setRoleDrafts((d) => ({ ...d, [activeRole]: nextInput }));
+      }
       if (selectedSlashIdx !== 0) setSelectedSlashIdx(0);
       return;
     }
 
     if (!key.ctrl && !key.meta && input) {
-      // Filter out raw unparsed escape sequences that terminals might emit
-      if (
-        input.startsWith('\x1b') ||
-        (input.startsWith('[') &&
-          (input.includes(';') ||
-            input.endsWith('~') ||
-            input.endsWith('u') ||
-            input.endsWith('I')))
-      ) {
+      // Filter out raw unparsed CSI escape sequences that terminals might emit
+      if (isStrippedTerminalEscape(input)) {
         return;
       }
-      setInputValue((prev) => {
-        const next = prev + input;
-        inputValueRef.current = next;
+      // Handle multi-character / multi-line un-bracketed paste chunks gracefully
+      if (
+        Array.from(input).length > 1 ||
+        input.includes('\r') ||
+        input.includes('\n') ||
+        input.includes('\t')
+      ) {
+        applyPromptPaste(input);
+        return;
+      }
+      const next = inputValueRef.current + input;
+      inputValueRef.current = next;
+      setInputValue(next);
+      if (viewMode !== 'startup') {
         roleDraftsRef.current[activeRole] = next;
         setRoleDrafts((d) => ({ ...d, [activeRole]: next }));
-        return next;
-      });
+      }
       if (selectedSlashIdx !== 0) setSelectedSlashIdx(0);
     }
   });
@@ -3443,7 +3607,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
   const promptLineCount = useMemo(() => {
     const promptInnerWidth = Math.max(20, dimensions.columns - 34);
     const contentLines = inputValue
-      ? wrapTextLines(inputValue, promptInnerWidth).length
+      ? wrapPromptLines(inputValue, promptInnerWidth).length
       : 1;
     return Math.max(3, contentLines);
   }, [inputValue, dimensions.columns]);
@@ -5628,13 +5792,16 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
     const rawLines =
       inputValue.length === 0
         ? [placeholder]
-        : wrapTextLines(inputValue, innerWidth);
+        : wrapPromptLines(inputValue, innerWidth);
 
     const minPromptHeight = 3;
     const displayLines = [...rawLines];
     while (displayLines.length < minPromptHeight) {
       displayLines.push('');
     }
+
+    const pasteBadgeBg = theme === 'system' ? '#d79921' : themePalette.yellow;
+    const pasteBadgeFg = '#002b36';
 
     return (
       <Box flexDirection="column" marginTop={1} width={boxWidth}>
@@ -5646,6 +5813,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
             : inputValue.length > 0 && isLastContentLine
               ? `${line}█`
               : line;
+          const paddedLine = lineContent.padEnd(innerWidth, ' ');
 
           return (
             <Box key={idx} flexDirection="row" width={boxWidth}>
@@ -5656,13 +5824,33 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
               >
                 │{' '}
               </Text>
-              <Text
-                color={isPlaceholder ? 'cyan' : 'white'}
-                bold={!isPlaceholder}
-                backgroundColor={themePalette.cardBg}
-              >
-                {lineContent.padEnd(innerWidth, ' ')}
-              </Text>
+              {isPlaceholder ? (
+                <Text color="cyan" backgroundColor={themePalette.cardBg}>
+                  {paddedLine}
+                </Text>
+              ) : (
+                splitPromptLineSegments(paddedLine).map((seg, sIdx) =>
+                  seg.isPasteBadge ? (
+                    <Text
+                      key={sIdx}
+                      color={pasteBadgeFg}
+                      backgroundColor={pasteBadgeBg}
+                      bold
+                    >
+                      {seg.text}
+                    </Text>
+                  ) : (
+                    <Text
+                      key={sIdx}
+                      color="white"
+                      backgroundColor={themePalette.cardBg}
+                      bold
+                    >
+                      {seg.text}
+                    </Text>
+                  ),
+                )
+              )}
             </Box>
           );
         })}
@@ -5790,7 +5978,7 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
       3,
       inputValue.length === 0
         ? 1
-        : wrapTextLines(inputValue, Math.max(10, chatAreaWidth - 2)).length,
+        : wrapPromptLines(inputValue, Math.max(10, chatAreaWidth - 2)).length,
     );
     const messagesViewportHeight = Math.max(3, contentHeight - (promptBoxLines + 1));
     chatViewportHeightRef.current = messagesViewportHeight;
@@ -6930,7 +7118,23 @@ export const CommandCenterApp: React.FC<CommandCenterProps> = ({
                 <Text bold color={activeTheme.accentColor}>
                   ❯{' '}
                 </Text>
-                <Text>{inputValue}</Text>
+                {splitPromptLineSegments(inputValue.replace(/\n/g, ' ↵ ')).map(
+                  (seg, sIdx) =>
+                    seg.isPasteBadge ? (
+                      <Text
+                        key={sIdx}
+                        color="#002b36"
+                        backgroundColor={
+                          theme === 'system' ? '#d79921' : themePalette.yellow
+                        }
+                        bold
+                      >
+                        {seg.text}
+                      </Text>
+                    ) : (
+                      <Text key={sIdx}>{seg.text}</Text>
+                    ),
+                )}
                 <Text color={activeTheme.accentColor}>█</Text>
               </Text>
               <Text dimColor>
