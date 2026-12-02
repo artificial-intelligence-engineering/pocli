@@ -82,7 +82,7 @@ export function getNextCarouselRole(
   return roles[nextIdx];
 }
 
-const ASCII_LOGO = [
+export const ASCII_LOGO = [
   '██████╗  ██████╗      ██████╗██╗     ██╗',
   '██╔══██╗██╔═══██╗    ██╔════╝██║     ██║',
   '██████╔╝██║   ██║    ██║     ██║     ██║',
@@ -90,6 +90,14 @@ const ASCII_LOGO = [
   '██║     ╚██████╔╝    ╚██████╗███████╗██║',
   '╚═╝      ╚═════╝      ╚═════╝╚══════╝╚═╝',
 ];
+
+export function formatTuiFarewellBanner(
+  version: string,
+  colorLogo?: (line: string) => string,
+): string {
+  const logoLines = colorLogo ? ASCII_LOGO.map(colorLogo) : ASCII_LOGO;
+  return ['', ...logoLines, '', `POCLI v${version}`, ''].join('\n');
+}
 
 /**
  * Canonical Solarized Palette (Ethan Schoonover)
