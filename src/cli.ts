@@ -33,7 +33,7 @@ import {
   updatePocli,
 } from './core/lifecycle.js';
 import readline from 'node:readline/promises';
-import { CommandCenterApp } from './tui/CommandCenterApp.js';
+import { CommandCenterApp, formatTuiFarewellBanner } from './tui/CommandCenterApp.js';
 import { fileURLToPath } from 'node:url';
 import { c, formatLogLineForTerminal } from './core/colors.js';
 import { handleLocalCliCommand } from './local/cli-handler.js';
@@ -828,6 +828,11 @@ async function main(): Promise<void> {
       if (isCleaningUp) return;
       isCleaningUp = true;
       exitFullscreenTerminal();
+      if (code === 0) {
+        process.stdout.write(
+          formatTuiFarewellBanner(getCliVersion(), (line) => c.cyanBold(line)),
+        );
+      }
       try {
         orchestrator.rag.stopWatchers();
       } catch {}
